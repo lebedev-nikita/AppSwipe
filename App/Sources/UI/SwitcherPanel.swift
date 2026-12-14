@@ -34,6 +34,8 @@ final class SwitcherPanel {
         private static let insetRatio: CGFloat = 0.074
         private static let gapRatio: CGFloat = 0.142
         private static let paddingRatio: CGFloat = 0.272
+        /// Share of an app icon's canvas that its artwork covers: 824 of 1024 points on Apple's icon grid.
+        static let artworkFraction: CGFloat = 0.805
         /// Very narrow or wide windows get a preview of this shape, cropped to fit.
         private static let aspects: ClosedRange<CGFloat> = 0.6...2.0
 
@@ -45,6 +47,12 @@ final class SwitcherPanel {
         /// Space between neighbouring highlights.
         var gap: CGFloat { (size * Self.gapRatio).rounded() }
         var highlightHeight: CGFloat { size + 2 * inset }
+        /// Extra horizontal room at each end of the scroll view so an icon's canvas (and its shadow)
+        /// isn't clipped when enlarged over its highlight.
+        var iconOverflow: CGFloat {
+            let canvas = (highlightHeight / Self.artworkFraction).rounded()
+            return max(0, ((canvas - highlightHeight) / 2 - gap / 2).rounded(.up))
+        }
         /// From the panel's edge to the nearest highlight.
         var padding: CGFloat { (size * Self.paddingRatio).rounded() }
         var iconCornerRadius: CGFloat { size * 0.225 }
@@ -95,6 +103,8 @@ final class SwitcherPanel {
     private var items: [Item] = []
     private var itemViews: [ItemView] = []
     private var metrics = Metrics(fitting: [nil], into: 1000)
+    /// Horizontal padding inside `row` and `scrollView` at each end, so end icons' shadows aren't clipped.
+    private var horizontalOverflow: CGFloat = 0
 
     /// Shows the Selection by enlarging its Item over the space its highlight would take, without the
     /// highlight.
@@ -143,12 +153,16 @@ final class SwitcherPanel {
         let screen = Displays.withPointer
         let maxWidth = screen.visibleFrame.width * Metrics.screenFraction
         metrics = Metrics(fitting: items.map(\.aspect), into: maxWidth)
+        // Only the Window Switcher can be empty, when it shows "No windows".
+        let isWindows = items.isEmpty || items.contains { $0.aspect != nil }
         let height = metrics.highlightHeight
+        let bottom = Metrics.bottomPadding + Metrics.titleBaseline
         // Each Item's view holds its highlight in the middle, with half the gap on either side.
         let edge = metrics.padding - metrics.gap / 2
+        horizontalOverflow = isWindows ? 0 : min(metrics.iconOverflow, max(0, edge.rounded(.down)))
 
         itemViews.forEach { $0.removeFromSuperview() }
-        var x: CGFloat = 0
+        var x = horizontalOverflow
         itemViews = items.map { item in
             let view = ItemView(image: item.image, aspect: item.aspect, metrics: metrics)
             view.badge = item.badge
@@ -156,26 +170,27 @@ final class SwitcherPanel {
             view.preview = item.preview
             view.enlargesSelection = enlargesSelection
             let width = metrics.itemWidth(aspect: item.aspect)
-            view.frame = NSRect(x: x, y: 0, width: width, height: height)
+            view.frame = NSRect(x: x, y: bottom, width: width, height: height)
             x += width
             row.addSubview(view)
             return view
         }
-        let rowWidth = max(x, metrics.itemWidth(aspect: nil))
+        let rowWidth = max(x - horizontalOverflow, metrics.itemWidth(aspect: nil))
         let visibleRowWidth = min(rowWidth, maxWidth - 2 * edge)
-        row.frame = NSRect(x: 0, y: 0, width: rowWidth, height: height)
 
-        let bottom = Metrics.bottomPadding + Metrics.titleBaseline
         // Titles stay within the rounded edges. The panel widens for the longest one, up to the minimum
         // room, so its width doesn't change as the Selection moves.
         let longestTitle = items.map { titleWidth(of: $0.title) }.max() ?? 0
         let titleRoom = min(longestTitle, metrics.minTitleWidth) + 2 * (metrics.padding + metrics.inset)
         let width = min(max(visibleRowWidth + 2 * edge, titleRoom), maxWidth)
         let size = NSSize(width: width, height: metrics.padding + height + bottom)
+        // The scroll view spans the full panel height and extends past the row's ends so icon shadows
+        // and Dock badges outside an Item's highlight aren't clipped by the clip view.
+        row.frame = NSRect(x: 0, y: 0, width: rowWidth + 2 * horizontalOverflow, height: size.height)
         scrollView.frame = NSRect(
-            x: ((width - visibleRowWidth) / 2).rounded(), y: bottom, width: visibleRowWidth, height: height)
-        // Only the Window Switcher can be empty, when it shows "No windows".
-        let cornerRadius = metrics.panelCornerRadius(windows: items.isEmpty || items.contains { $0.aspect != nil })
+            x: ((width - visibleRowWidth) / 2).rounded() - horizontalOverflow, y: 0,
+            width: visibleRowWidth + 2 * horizontalOverflow, height: size.height)
+        let cornerRadius = metrics.panelCornerRadius(windows: isWindows)
         glass.cornerRadius = cornerRadius
         veil.layer?.cornerRadius = cornerRadius
         let frame = screen.frame
@@ -214,7 +229,7 @@ final class SwitcherPanel {
         var center = scrollView.frame.midX
         if itemViews.indices.contains(index) {
             let view = itemViews[index]
-            view.scrollToVisible(view.bounds)
+            row.scrollToVisible(view.frame.insetBy(dx: -horizontalOverflow, dy: 0))
             title = items[index].title
             center = scrollView.frame.minX + view.frame.midX - scrollView.documentVisibleRect.minX
         } else {
@@ -286,8 +301,6 @@ final class SwitcherPanel {
 }
 
 private final class ItemView: NSView {
-    /// Share of an app icon's canvas that its artwork covers: 824 of 1024 points on Apple's icon grid.
-    private static let artworkFraction: CGFloat = 0.805
     /// A window's app icon, shown until its preview arrives, relative to the preview's height.
     private static let placeholderFraction: CGFloat = 0.6
 
@@ -365,7 +378,7 @@ private final class ItemView: NSView {
             badgeView.isHidden = true
             return
         }
-        let canvas = (size / Self.artworkFraction).rounded()
+        let canvas = (size / SwitcherPanel.Metrics.artworkFraction).rounded()
         imageView.frame = NSRect(x: content.midX - canvas / 2, y: content.midY - canvas / 2, width: canvas, height: canvas)
         // Like the Dock, the badge sits over the icon's top-right corner.
         let badgeHeight = (size * 0.44).rounded()
