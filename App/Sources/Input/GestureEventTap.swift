@@ -10,6 +10,8 @@ final class GestureEventTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var touchIDs = TouchIDs()
+    private var hidTracker = HIDTouchTracker()
+    private var hidFallbackSenders: Set<UInt64> = []
     private var loggedFirstEvent = false
 
     init(onFrame: @escaping (TouchFrame) -> Void) {
@@ -40,6 +42,9 @@ final class GestureEventTap {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         self.port = port
         self.source = source
+        touchIDs.reset()
+        hidTracker.reset()
+        hidFallbackSenders.removeAll()
         loggedFirstEvent = false
         return true
     }
@@ -51,6 +56,9 @@ final class GestureEventTap {
         CFMachPortInvalidate(port)
         self.port = nil
         source = nil
+        touchIDs.reset()
+        hidTracker.reset()
+        hidFallbackSenders.removeAll()
     }
 
     private func handle(_ type: CGEventType, _ event: CGEvent) {
@@ -61,32 +69,52 @@ final class GestureEventTap {
         }
         guard type.rawValue == NSEvent.EventType.gesture.rawValue else { return }
         let nsEvent = NSEvent(cgEvent: event)
+        let allTouches = nsEvent?.allTouches() ?? []
         // Direct touches come from touch screens and the Touch Bar, not from trackpads.
-        let touches: Set<NSTouch> = nsEvent?.allTouches().filter { $0.type == .indirect } ?? []
+        let touches = allTouches.filter { $0.type == .indirect }
         if !loggedFirstEvent {
             loggedFirstEvent = true
             DiagnosticLog.write(
                 "first gesture event: converted \(nsEvent != nil), "
-                    + "\(nsEvent?.allTouches().count ?? 0) touches, \(touches.count) indirect")
+                    + "\(allTouches.count) touches, \(touches.count) indirect")
         }
-        guard let nsEvent else { return }
-        // macOS sends empty gesture events between real ones.
-        guard let first = touches.first else { return }
-        // TODO: `normalizedPosition` raises an Objective-C exception for touches forwarded by
-        // Universal Control, which Swift cannot catch.
-        let frame = TouchFrame(
-            time: nsEvent.timestamp,
-            surface: Size(width: millimetres(first.deviceSize.width), height: millimetres(first.deviceSize.height)),
-            touches: touches.map { touch in
-                Touch(
-                    id: touchIDs.id(for: touch),
-                    x: touch.normalizedPosition.x,
-                    y: touch.normalizedPosition.y,
-                    phase: Touch.Phase(touch.phase),
-                    isResting: touch.isResting)
+        if let nsEvent, let first = touches.first {
+            let sender = HIDTouches.senderRegistryID(from: event)
+            if hidFallbackSenders.remove(sender) != nil {
+                DiagnosticLog.write("NSEvent touches resumed for sender 0x\(String(sender, radix: 16))")
             }
-            .sorted { $0.id < $1.id })
-        touchIDs.forgetLifted(touches)
+            let surface = Size(width: millimetres(first.deviceSize.width), height: millimetres(first.deviceSize.height))
+            HIDTouches.rememberSurface(surface, for: event)
+            // TODO: `normalizedPosition` raises an Objective-C exception for touches forwarded by
+            // Universal Control, which Swift cannot catch.
+            let frame = TouchFrame(
+                time: nsEvent.timestamp,
+                surface: surface,
+                touches: touches.map { touch in
+                    Touch(
+                        id: touchIDs.id(for: touch),
+                        x: touch.normalizedPosition.x,
+                        y: touch.normalizedPosition.y,
+                        phase: Touch.Phase(touch.phase),
+                        isResting: touch.isResting)
+                }
+                .sorted { $0.id < $1.id })
+            touchIDs.forgetLifted(touches)
+            onFrame(frame)
+            return
+        }
+        // AppKit returns empty touches both for macOS's spacer gesture events and when its
+        // NSTouchDevice cache goes stale after sleep/wake. Fall back to the raw HID touch paths.
+        guard allTouches.isEmpty, let snapshot = HIDTouches.snapshot(from: event) else { return }
+        let time = nsEvent?.timestamp ?? Double(event.timestamp) / 1e9
+        guard let frame = hidTracker.frame(
+            senderID: snapshot.senderID, time: time, surface: snapshot.surface, paths: snapshot.paths)
+        else { return }
+        if hidFallbackSenders.insert(snapshot.senderID).inserted {
+            touchIDs.reset()
+            DiagnosticLog.write(
+                "NSEvent returned no touches; falling back to HID touches for sender 0x\(String(snapshot.senderID, radix: 16))")
+        }
         onFrame(frame)
     }
 
@@ -114,6 +142,11 @@ private struct TouchIDs {
             ids[touch.identity as! NSObject] = nil
         }
         if ids.isEmpty { next = 1 }
+    }
+
+    mutating func reset() {
+        ids.removeAll()
+        next = 1
     }
 }
 
